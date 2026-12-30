@@ -8,27 +8,25 @@ import "C"
 
 import (
 	"archive/zip"
+	"compress/flate"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
 
+	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
 )
 
-const updateArchiveRoot = "Ollama.app"
-
-type bundleEntryScope int
-
 const (
-	bundleEntryRelative bundleEntryScope = iota
-	bundleEntryWithArchiveRoot
+	updateArchiveRoot = "Ollama.app"
+	bundleTempPrefix  = ".ollama-update-"
 )
 
 var (
@@ -54,6 +52,9 @@ var BundlePath = func() string {
 
 	return filepath.Dir(filepath.Dir(filepath.Dir(exe)))
 }()
+
+// Remember the resolved directory before a manual install can replace it.
+var runningBundle, _ = os.Stat(BundlePath)
 
 func init() {
 	VerifyDownload = verifyDownload
@@ -91,163 +92,228 @@ func init() {
 }
 
 func DoUpgrade(interactive bool) error {
-	// TODO use UpgradeLogFile to record the upgrade details from->to version, etc.
-
 	bundle := getStagedUpdate()
 	if bundle == "" {
-		return fmt.Errorf("failed to lookup downloads")
+		return errors.New("failed to lookup downloads")
 	}
-
-	slog.Info("starting upgrade", "app", BundlePath, "update", bundle, "pid", os.Getpid(), "log", UpgradeLogFile)
-
-	// TODO - in the future, consider shutting down the backend server now to give it
-	// time to drain connections and stop allowing new connections while we perform the
-	// actual upgrade to reduce the overall time to complete
-	contentsName := filepath.Join(BundlePath, "Contents")
-	appBackup := filepath.Join(appBackupDir, "Ollama.app")
-	contentsOldName := filepath.Join(appBackup, "Contents")
-
-	// Verify old doesn't exist yet
-	if _, err := os.Stat(contentsOldName); err == nil {
-		slog.Error("prior upgrade failed", "backup", contentsOldName)
-		return fmt.Errorf("prior upgrade failed - please upgrade manually by installing the bundle")
+	if err := installBundle(bundle, BundlePath, interactive, verifyExtractedBundle); err != nil {
+		if errors.Is(err, errInvalidBundle) || errors.Is(err, ErrUpdateObsolete) {
+			_ = os.Remove(bundle)
+		}
+		return err
 	}
-	if err := os.MkdirAll(appBackupDir, 0o755); err != nil {
-		return fmt.Errorf("unable to create backup dir %s: %w", appBackupDir, err)
-	}
-
-	// Verify bundle loads before starting staging process
-	r, err := zip.OpenReader(bundle)
-	if err != nil {
-		return fmt.Errorf("unable to open upgrade bundle %s: %w", bundle, err)
-	}
-	defer r.Close()
-
-	slog.Debug("temporarily staging old version", "staging", appBackup)
-	if err := os.Rename(BundlePath, appBackup); err != nil {
-		if !interactive {
-			// We don't want to prompt for permission if we're attempting to upgrade at startup
-			return fmt.Errorf("unable to upgrade in non-interactive mode with permission problems: %w", err)
-		}
-		// TODO actually inspect the error and look for permission problems before trying chown
-		slog.Warn("unable to backup old version due to permission problems, changing ownership", "error", err)
-		u, err := user.Current()
-		if err != nil {
-			return err
-		}
-		if !chownWithAuthorization(u.Username) {
-			return fmt.Errorf("unable to change permissions to complete upgrade")
-		}
-		if err := os.Rename(BundlePath, appBackup); err != nil {
-			return fmt.Errorf("unable to perform upgrade - failed to stage old version: %w", err)
-		}
-	}
-
-	// Get ready to try to unwind a partial upgrade failure during unzip
-	// If something goes wrong, we attempt to put the old version back.
-	anyFailures := false
-	defer func() {
-		if anyFailures {
-			slog.Warn("upgrade failures detected, attempting to revert")
-			if err := os.RemoveAll(BundlePath); err != nil {
-				slog.Warn("failed to remove partial upgrade", "path", BundlePath, "error", err)
-				// At this point, we're basically hosed and the user will need to re-install
-				return
-			}
-			if err := os.Rename(appBackup, BundlePath); err != nil {
-				slog.Error("failed to revert to prior version", "path", contentsName, "error", err)
-			}
-		}
-	}()
-
-	// Bundle contents Ollama.app/Contents/...
-	links := []*zip.File{}
-	for _, f := range r.File {
-		s := strings.SplitN(f.Name, "/", 2)
-		if len(s) < 2 || s[1] == "" {
-			slog.Debug("skipping", "file", f.Name)
-			continue
-		}
-		name := s[1]
-		if strings.HasSuffix(name, "/") {
-			d, err := bundleEntryPath(BundlePath, name, bundleEntryRelative)
-			if err != nil {
-				anyFailures = true
-				return err
-			}
-			err = os.MkdirAll(d, 0o755)
-			if err != nil {
-				anyFailures = true
-				return fmt.Errorf("failed to mkdir %s: %w", d, err)
-			}
-			continue
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			// Defer links to the end
-			links = append(links, f)
-			continue
-		}
-
-		destName, err := bundleEntryPath(BundlePath, name, bundleEntryRelative)
-		if err != nil {
-			anyFailures = true
-			return err
-		}
-		if err := extractBundleFile(f, destName, name); err != nil {
-			anyFailures = true
-			return err
-		}
-	}
-	for _, f := range links {
-		s := strings.SplitN(f.Name, "/", 2) // Strip off Ollama.app/
-		if len(s) < 2 || s[1] == "" {
-			slog.Debug("skipping link", "file", f.Name)
-			continue
-		}
-		name := s[1]
-		src, err := f.Open()
-		if err != nil {
-			anyFailures = true
-			return err
-		}
-		buf, err := io.ReadAll(src)
-		if err != nil {
-			anyFailures = true
-			return err
-		}
-		link := string(buf)
-		if link == "" {
-			anyFailures = true
-			return fmt.Errorf("bundle contains empty symlink %s", f.Name)
-		}
-		if filepath.IsAbs(link) {
-			anyFailures = true
-			return fmt.Errorf("bundle contains absolute symlink %s -> %s", f.Name, link)
-		}
-		if !validBundleLinkTarget(name, link, bundleEntryRelative) {
-			anyFailures = true
-			return fmt.Errorf("bundle contains invalid symlink %s -> %s", f.Name, link)
-		}
-		destName, err := bundleEntryPath(BundlePath, name, bundleEntryRelative)
-		if err != nil {
-			anyFailures = true
-			return err
-		}
-		if err = os.Symlink(link, destName); err != nil {
-			anyFailures = true
-			return err
-		}
-	}
-
-	f, err := os.OpenFile(UpgradeMarkerFile, os.O_RDONLY|os.O_CREATE, 0o666)
-	if err != nil {
+	if err := os.WriteFile(UpgradeMarkerFile, nil, 0o600); err != nil {
 		slog.Warn("unable to create marker file", "file", UpgradeMarkerFile, "error", err)
 	}
-	f.Close()
-	// Make sure to remove the staged download now that we succeeded so we don't inadvertently try again.
 	cleanupOldDownloads(UpdateStageDir)
-
 	return nil
+}
+
+// Keep a link in /Applications intact. Both the swap and cleanup must
+// operate alongside the actual bundle, which may be on another volume.
+func resolveBundlePath(path string) (string, error) {
+	if !filepath.IsAbs(path) || filepath.Ext(path) != ".app" {
+		return "", errors.New("not running from an application bundle")
+	}
+	installed, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(installed)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || filepath.Ext(installed) != ".app" {
+		return "", fmt.Errorf("invalid installation path %s", installed)
+	}
+	return installed, nil
+}
+
+func installBundle(archive, installed string, interactive bool, verify func(string) error) error {
+	installed, err := resolveBundlePath(installed)
+	if err != nil {
+		return err
+	}
+
+	original, err := os.Lstat(installed)
+	if err != nil || !original.IsDir() {
+		return fmt.Errorf("invalid installation path %s", installed)
+	}
+	if runningBundle != nil && !os.SameFile(runningBundle, original) {
+		return ErrUpdateObsolete
+	}
+	file, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	if installed == SystemWidePath && original.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		// Only the installer can preserve the owner of a managed copy.
+		err = os.ErrPermission
+	} else {
+		err = withPreparedBundle(file, installed, verify, func(candidate string) error {
+			// A writable parent can allow a swap even when cleanup would fail.
+			if err := unix.Access(filepath.Join(installed, "Contents"), unix.W_OK); errors.Is(err, os.ErrPermission) {
+				return err
+			}
+			return swapBundle(candidate, installed, original)
+		})
+	}
+	if mayAuthorizeReplacement(installed, interactive, err) {
+		return requestAuthorizedInstall(file, original, submitUpdateHelper)
+	}
+	return err
+}
+
+// The helper and the ordinary update share extraction, verification, cleanup
+// and the atomic exchange. Only the helper changes the new bundle's owner.
+func withPreparedBundle(archive *os.File, installed string, verify, replace func(string) error) error {
+	// Stage on the destination volume. A failed exchange leaves the running
+	// app in place. After success the private directory holds the old app.
+	dir, err := os.MkdirTemp(filepath.Dir(installed), bundleTempPrefix)
+	if err != nil {
+		return fmt.Errorf("prepare update next to %s: %w", installed, err)
+	}
+	lock, err := lockBundleDir(dir)
+	if err != nil {
+		_ = os.Remove(dir)
+		return err
+	}
+	defer lock.Close()
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			slog.Warn("unable to clean up update", "path", dir, "error", err)
+		}
+	}()
+	if err := extractAndVerifyFile(archive, dir, verify); err != nil {
+		// Corruption can surface while reading an entry long after the ZIP
+		// was opened. Keep the download for retry on local filesystem errors.
+		var corrupt flate.CorruptInputError
+		if errors.Is(err, zip.ErrFormat) || errors.Is(err, zip.ErrChecksum) ||
+			errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &corrupt) {
+			return fmt.Errorf("%w: %w", errInvalidBundle, err)
+		}
+		return err
+	}
+	return replace(filepath.Join(dir, updateArchiveRoot))
+}
+
+// ErrUpdateObsolete means the installed copy changed or already includes this update.
+var ErrUpdateObsolete = errors.New("this update no longer applies to the installed app")
+
+// Ollama tags release candidates as rc2 and rc10. Make the number a separate
+// semver identifier so it compares numerically.
+func releaseVersion(v string) string {
+	v = "v" + strings.TrimPrefix(v, "v")
+	if base, rc, ok := strings.Cut(v, "-rc"); ok && len(rc) > 0 && rc[0] >= '0' && rc[0] <= '9' {
+		v = base + "-rc." + rc
+	}
+	return semver.Canonical(v)
+}
+
+func bundleVersion(bundle string) string {
+	path := C.CString(filepath.Join(bundle, "Contents", "Info.plist"))
+	defer C.free(unsafe.Pointer(path))
+	v := C.readBundleVersion(path)
+	if v == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(v))
+	return releaseVersion(C.GoString(v))
+}
+
+func checkBundleVersion(candidate, installed string) error {
+	next := bundleVersion(candidate)
+	if next == "" {
+		if _, err := os.Lstat(candidate); err != nil {
+			return err
+		}
+		return fmt.Errorf("%w: missing or invalid update version", errInvalidBundle)
+	}
+	current := bundleVersion(installed)
+	if current == "" {
+		return errors.New("cannot read installed application version")
+	}
+	if semver.Compare(next, current) <= 0 {
+		return ErrUpdateObsolete
+	}
+	return nil
+}
+
+func swapBundle(candidate, installed string, original os.FileInfo) error {
+	// Both installers compare the verified candidate against the current
+	// on-disk version. The running process can predate a manual upgrade.
+	if err := checkBundleVersion(candidate, installed); err != nil {
+		return err
+	}
+	// A manual install may have replaced the app while the prompt was open.
+	current, err := os.Lstat(installed)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, original) {
+		return ErrUpdateObsolete
+	}
+	if err := unix.RenamexNp(candidate, installed, unix.RENAME_SWAP); err != nil {
+		return fmt.Errorf("replace %s: %w", installed, err)
+	}
+	return nil
+}
+
+func lockBundleDir(path string) (*os.File, error) {
+	return os.OpenFile(path, unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_EXLOCK|unix.O_NONBLOCK, 0)
+}
+
+func cleanupInstallFiles() {
+	cleanupBundleDirs(BundlePath)
+}
+
+// An interrupted swap can leave either copy in the temporary directory.
+// Only remove private, inactive staging directories belonging to this user.
+func cleanupBundleDirs(installed string) {
+	installed, err := resolveBundlePath(installed)
+	if err != nil {
+		return
+	}
+	parent := filepath.Dir(installed)
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		id, ok := strings.CutPrefix(entry.Name(), bundleTempPrefix)
+		if !ok || !entry.IsDir() {
+			continue
+		}
+		if _, err := strconv.ParseUint(id, 10, 32); err != nil {
+			continue
+		}
+		path := filepath.Join(parent, entry.Name())
+		dir, err := lockBundleDir(path)
+		if err != nil {
+			continue
+		}
+		if isBundleTempDir(dir) {
+			if err := os.RemoveAll(path); err != nil {
+				slog.Warn("remove interrupted app update", "path", path, "error", err)
+			}
+		}
+		dir.Close()
+	}
+}
+
+func isBundleTempDir(dir *os.File) bool {
+	var stat unix.Stat_t
+	if unix.Fstat(int(dir.Fd()), &stat) != nil || int(stat.Uid) != os.Geteuid() || stat.Mode&0o077 != 0 {
+		return false
+	}
+	files, err := dir.ReadDir(-1)
+	return err == nil && len(files) == 1 && files[0].IsDir() && files[0].Name() == updateArchiveRoot
+}
+
+func mayAuthorizeReplacement(installed string, interactive bool, err error) bool {
+	return interactive && installed == SystemWidePath && errors.Is(err, os.ErrPermission) && !errors.Is(err, errInvalidBundle)
 }
 
 func DoPostUpgradeCleanup() error {
@@ -260,48 +326,84 @@ func DoPostUpgradeCleanup() error {
 	return os.Remove(UpgradeMarkerFile)
 }
 
+var errInvalidBundle = errors.New("invalid update bundle")
+
 func verifyDownload() error {
 	bundle := getStagedUpdate()
 	if bundle == "" {
-		return fmt.Errorf("failed to lookup downloads")
+		return errors.New("failed to lookup downloads")
 	}
-	slog.Debug("verifying update", "bundle", bundle)
-
-	// Extract zip file into a temporary location so we can run the cert verification routines
 	dir, err := os.MkdirTemp("", "ollama_update_verify")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	r, err := zip.OpenReader(bundle)
-	if err != nil {
-		return fmt.Errorf("unable to open upgrade bundle %s: %w", bundle, err)
+	if err := extractAndVerify(bundle, dir, verifyExtractedBundle); err != nil {
+		return err
 	}
-	defer r.Close()
-	links := []*zip.File{}
+	if BundlePath != "" {
+		return checkBundleVersion(filepath.Join(dir, updateArchiveRoot), BundlePath)
+	}
+	return nil
+}
+
+func extractAndVerify(bundle, dir string, verify func(string) error) error {
+	f, err := os.Open(bundle)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return extractAndVerifyFile(f, dir, verify)
+}
+
+func extractAndVerifyFile(f *os.File, dir string, verify func(string) error) error {
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: expected a regular archive", errInvalidBundle)
+	}
+	r, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		return fmt.Errorf("open upgrade bundle: %w", err)
+	}
+	app := filepath.Join(dir, updateArchiveRoot)
+	if err := os.Mkdir(app, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(app)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	var links []*zip.File
 	for _, f := range r.File {
-		if strings.HasSuffix(f.Name, "/") {
-			d, err := bundleEntryPath(dir, f.Name, bundleEntryWithArchiveRoot)
-			if err != nil {
+		if f.Name == updateArchiveRoot+"/" {
+			continue
+		}
+		name, ok := strings.CutPrefix(strings.TrimSuffix(f.Name, "/"), updateArchiveRoot+"/")
+		if !ok || name == "." || !filepath.IsLocal(name) || filepath.Clean(name) != name {
+			return fmt.Errorf("%w: bundle contains invalid path: %s", errInvalidBundle, f.Name)
+		}
+		if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return err
+		}
+		switch {
+		case f.Mode().IsDir():
+			if err := root.MkdirAll(name, 0o755); err != nil {
 				return err
 			}
-			err = os.MkdirAll(d, 0o755)
-			if err != nil {
-				return fmt.Errorf("failed to mkdir %s: %w", d, err)
-			}
-			continue
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			// Defer links to the end
+		case f.Mode()&os.ModeSymlink != 0:
+			// Never write regular files through archive-provided links.
 			links = append(links, f)
-			continue
-		}
-		destName, err := bundleEntryPath(dir, f.Name, bundleEntryWithArchiveRoot)
-		if err != nil {
-			return err
-		}
-		if err := extractBundleFile(f, destName, f.Name); err != nil {
-			return err
+		case f.Mode().IsRegular():
+			if err := extractBundleFile(root, f, name); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%w: unsupported entry %s", errInvalidBundle, f.Name)
 		}
 	}
 	for _, f := range links {
@@ -309,100 +411,56 @@ func verifyDownload() error {
 		if err != nil {
 			return err
 		}
-		buf, err := io.ReadAll(src)
+		buf, err := io.ReadAll(io.LimitReader(src, 4097))
+		src.Close()
 		if err != nil {
 			return err
 		}
 		link := string(buf)
-		if link == "" {
-			return fmt.Errorf("bundle contains empty symlink %s", f.Name)
-		}
 		if filepath.IsAbs(link) {
-			return fmt.Errorf("bundle contains absolute symlink %s -> %s", f.Name, link)
+			return fmt.Errorf("%w: bundle contains absolute symlink %s", errInvalidBundle, f.Name)
 		}
-		if !validBundleLinkTarget(f.Name, link, bundleEntryWithArchiveRoot) {
-			return fmt.Errorf("bundle contains invalid symlink %s -> %s", f.Name, link)
+		name := strings.TrimPrefix(f.Name, updateArchiveRoot+"/")
+		if link == "" || len(buf) > 4096 || !filepath.IsLocal(filepath.Join(filepath.Dir(name), link)) {
+			return fmt.Errorf("%w: bundle contains invalid symlink %s", errInvalidBundle, f.Name)
 		}
-		destName, err := bundleEntryPath(dir, f.Name, bundleEntryWithArchiveRoot)
-		if err != nil {
-			return err
-		}
-		if err = os.Symlink(link, destName); err != nil {
+		if err := root.Symlink(link, name); err != nil {
 			return err
 		}
 	}
-
-	if err := verifyExtractedBundle(filepath.Join(dir, "Ollama.app")); err != nil {
-		return fmt.Errorf("signature verification failed: %s", err)
+	// Resolve entire chains within the candidate, including framework links.
+	for _, f := range links {
+		if _, err := root.Stat(strings.TrimPrefix(f.Name, updateArchiveRoot+"/")); err != nil {
+			return fmt.Errorf("%w: bundle contains invalid symlink: %w", errInvalidBundle, err)
+		}
+	}
+	if err := verify(app); err != nil {
+		return fmt.Errorf("%w: signature verification failed: %w", errInvalidBundle, err)
 	}
 	return nil
 }
 
-func bundleEntryPath(root, name string, scope bundleEntryScope) (string, error) {
-	cleanName := filepath.Clean(filepath.FromSlash(name))
-	if !filepath.IsLocal(cleanName) {
-		return "", fmt.Errorf("bundle contains invalid path: %s", name)
-	}
-	if scope == bundleEntryWithArchiveRoot && cleanName != updateArchiveRoot &&
-		!strings.HasPrefix(cleanName, updateArchiveRoot+string(os.PathSeparator)) {
-		return "", fmt.Errorf("bundle contains invalid path: %s", name)
-	}
-	return filepath.Join(root, cleanName), nil
-}
-
-func extractBundleFile(f *zip.File, destName, name string) error {
+func extractBundleFile(root *os.Root, f *zip.File, name string) error {
 	src, err := f.Open()
 	if err != nil {
 		return fmt.Errorf("failed to open bundle file %s: %w", name, err)
 	}
 	defer src.Close()
 
-	d := filepath.Dir(destName)
-	if _, err := os.Stat(d); err != nil {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return fmt.Errorf("failed to mkdir %s: %w", d, err)
-		}
-	}
-
-	destFile, err := os.OpenFile(destName, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	// Preserve executable bits without allowing group or world writes.
+	destFile, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644|f.Mode().Perm()&0o111)
 	if err != nil {
-		return fmt.Errorf("failed to open output file %s: %w", destName, err)
+		return fmt.Errorf("failed to open output file %s: %w", name, err)
 	}
-	defer destFile.Close()
 
 	if _, err := io.Copy(destFile, src); err != nil {
-		return fmt.Errorf("failed to open extract file %s: %w", destName, err)
+		destFile.Close()
+		return fmt.Errorf("failed to extract file %s: %w", name, err)
 	}
-	return nil
+	return destFile.Close()
 }
 
-func validBundleLinkTarget(name, link string, scope bundleEntryScope) bool {
-	cleanTarget := filepath.Clean(filepath.Join(filepath.Dir(filepath.FromSlash(name)), filepath.FromSlash(link)))
-	if !filepath.IsLocal(cleanTarget) {
-		return false
-	}
-	return scope == bundleEntryRelative || cleanTarget == updateArchiveRoot ||
-		strings.HasPrefix(cleanTarget, updateArchiveRoot+string(os.PathSeparator))
-}
-
-// If we detect an upgrade bundle, attempt to upgrade at startup
 func DoUpgradeAtStartup() error {
-	bundle := getStagedUpdate()
-	if bundle == "" {
-		return fmt.Errorf("failed to lookup downloads")
-	}
-
-	if BundlePath == "" {
-		return fmt.Errorf("unable to upgrade at startup, app in development mode")
-	}
-
-	// [Re]verify before proceeding
-	if err := VerifyDownload(); err != nil {
-		_ = os.Remove(bundle)
-		slog.Warn("verification failure", "bundle", bundle, "error", err)
-		return nil
-	}
-	slog.Info("performing update at startup", "bundle", bundle)
 	return DoUpgrade(false)
 }
 
@@ -425,21 +483,13 @@ func IsUpdatePending() bool {
 	return getStagedUpdate() != ""
 }
 
-func chownWithAuthorization(user string) bool {
-	u := C.CString(user)
-	defer C.free(unsafe.Pointer(u))
-	return bool(C.chownWithAuthorization(u))
-}
-
 func verifyExtractedBundle(path string) error {
 	p := C.CString(path)
 	defer C.free(unsafe.Pointer(p))
-	resp := C.verifyExtractedBundle(p)
-	if resp == nil {
-		return nil
+	if status := C.verifyExtractedBundle(p); status != 0 {
+		return fmt.Errorf("invalid Ollama code signature (OSStatus %d)", status)
 	}
-
-	return errors.New(C.GoString(resp))
+	return nil
 }
 
 //export goLogInfo
@@ -471,18 +521,39 @@ func alreadyMoved() string {
 		slog.Warn("failed to stat running executable", "path", exe, "error", err)
 		return ""
 	}
-	selfSys := self.Sys().(*syscall.Stat_t)
+
 	for _, installedAppPath := range installedAppPaths {
 		app, err := os.Stat(installedAppPath)
 		if err != nil {
 			slog.Debug("failed to stat installed app path", "path", installedAppPath, "error", err)
 			continue
 		}
-		appSys := app.Sys().(*syscall.Stat_t)
 
-		if appSys.Ino == selfSys.Ino {
-			return filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
+		bundle := filepath.Dir(filepath.Dir(filepath.Dir(installedAppPath)))
+		if os.SameFile(self, app) {
+			return bundle
+		}
+
+		// App Translocation preserves the inode but changes the device ID.
+		// Inodes can repeat on unrelated volumes, so check the mount source.
+		if self.Sys().(*syscall.Stat_t).Ino != app.Sys().(*syscall.Stat_t).Ino {
+			continue
+		}
+		var mount unix.Statfs_t
+		if unix.Statfs(exe, &mount) == nil && translocatedFrom(exe, bundle, &mount) {
+			return bundle
 		}
 	}
 	return ""
+}
+
+func translocatedFrom(exe, bundle string, mount *unix.Statfs_t) bool {
+	if mount.Flags&unix.MNT_RDONLY == 0 ||
+		unix.ByteSliceToString(mount.Fstypename[:]) != "nullfs" ||
+		unix.ByteSliceToString(mount.Mntfromname[:]) != bundle {
+		return false
+	}
+	root := unix.ByteSliceToString(mount.Mntonname[:])
+	return filepath.Base(filepath.Dir(root)) == "AppTranslocation" &&
+		exe == filepath.Join(root, "d", filepath.Base(bundle), "Contents", "MacOS", "Ollama")
 }
