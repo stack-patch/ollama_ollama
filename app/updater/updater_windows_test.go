@@ -16,14 +16,8 @@ import (
 )
 
 func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
-	oldUpdateStageDir := UpdateStageDir
-	defer func() {
-		UpdateStageDir = oldUpdateStageDir
-	}()
-
-	t.Setenv("LOCALAPPDATA", t.TempDir())
-	UpdateStageDir = t.TempDir()
-	bundle := filepath.Join(UpdateStageDir, "update-1", "OllamaSetup.exe")
+	u := testUpdater(t)
+	bundle := filepath.Join(u.stageDir, "update-1", "OllamaSetup.exe")
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -31,15 +25,15 @@ func TestVerifyDownloadRejectsUnsignedWindowsInstaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err := verifyDownload(bundle)
+	err := u.verifyDownload(bundle)
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}
 }
 
-func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
-	setupUpdateTest(t)
-	bundle := filepath.Join(UpdateStageDir, "update-1", "OllamaSetup.exe")
+func TestInstallAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
+	u := testUpdater(t)
+	bundle := filepath.Join(u.stageDir, "update-1", "OllamaSetup.exe")
 	if err := os.MkdirAll(filepath.Dir(bundle), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +41,8 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	publishFixture(t, bundle)
-	err := preferenceUpdater(t, true).installPending(false)
+	publishFixture(t, u, bundle)
+	err := u.installPending(false)
 	if err == nil || !strings.Contains(err.Error(), "signature verification failed") {
 		t.Fatalf("expected signature verification failure, got %v", err)
 	}
@@ -60,27 +54,24 @@ func TestDoUpgradeAtStartupRejectsUnsignedWindowsInstaller(t *testing.T) {
 func TestFinishInstall(t *testing.T) {
 	for _, outcome := range []string{"success", "setup error", "relaunch error"} {
 		t.Run(outcome, func(t *testing.T) {
-			setupUpdateTest(t)
-			oldMarker := UpgradeMarkerFile
-			t.Cleanup(func() { UpgradeMarkerFile = oldMarker })
-			UpgradeMarkerFile = filepath.Join(t.TempDir(), "upgraded")
-			path := filepath.Join(UpdateStageDir, "update-1", Installer)
+			u := testUpdater(t)
+			path := filepath.Join(u.stageDir, "update-1", installerName)
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(path, []byte("installer"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			publishFixture(t, path)
+			publishFixture(t, u, path)
 
 			var result error
 			if outcome == "setup error" {
 				result = errors.New("exit status 4")
 			}
 			relaunched := false
-			err := finishInstall(mustPending(t), result, func() error {
+			err := u.finishInstall(mustPending(t, u), result, func() error {
 				relaunched = true
-				if _, err := os.Stat(UpgradeMarkerFile); (err == nil) != (result == nil) {
+				if _, err := os.Stat(u.markerFile()); (err == nil) != (result == nil) {
 					t.Fatalf("success marker: %v, setup result: %v", err, result)
 				}
 				if outcome == "relaunch error" {
@@ -91,30 +82,37 @@ func TestFinishInstall(t *testing.T) {
 			if errors.Is(err, ErrSetupFailed) != (outcome == "setup error") || errors.Is(err, ErrRelaunchFailed) != (outcome == "relaunch error") {
 				t.Fatalf("unexpected result for %s: %v", outcome, err)
 			}
-			if _, markerErr := os.Stat(UpgradeMarkerFile); (markerErr == nil) != (outcome == "success") {
+			if _, markerErr := os.Stat(u.markerFile()); (markerErr == nil) != (outcome == "success") {
 				t.Fatalf("unexpected upgrade marker after %s: %v", outcome, markerErr)
 			}
-			if !relaunched || (err == nil) != (outcome == "success") || IsUpdatePending() != (result != nil) {
-				t.Fatalf("relaunched=%v, pending=%v, error=%v", relaunched, IsUpdatePending(), err)
+			if !relaunched || (err == nil) != (outcome == "success") || hasPending(t, u) != (result != nil) {
+				t.Fatalf("relaunched=%v, pending=%v, error=%v", relaunched, hasPending(t, u), err)
 			}
 		})
 	}
 }
 
-func TestCleanupRunningInstaller(t *testing.T) {
-	setupUpdateTest(t)
-	path := filepath.Join(filepath.Dir(UpdateStageDir), Installer)
+// Keep Setup open without delete sharing, as a running installer would.
+func runningInstaller(t *testing.T, u *Updater) *os.File {
+	t.Helper()
+	path := filepath.Join(filepath.Dir(u.stageDir), installerName)
 	if err := os.WriteFile(path, []byte("setup"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Hold the file open without delete sharing, as a running Setup would.
 	setup, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer setup.Close()
+	t.Cleanup(func() { setup.Close() })
+	return setup
+}
+
+func TestCleanupRunningInstaller(t *testing.T) {
+	u := testUpdater(t)
+	setup := runningInstaller(t, u)
+	path := setup.Name()
 	synctest.Test(t, func(t *testing.T) {
-		go cleanupInstallFiles(t.Context())
+		go u.cleanupInstallFiles(t.Context())
 		synctest.Wait()
 		if _, err := os.Stat(path); err != nil {
 			t.Fatal(err)
@@ -128,6 +126,47 @@ func TestCleanupRunningInstaller(t *testing.T) {
 			t.Fatalf("previous installer still present after Setup exited: %v", err)
 		}
 	})
+}
+
+func TestCleanupLockedInstallerOnNextLaunch(t *testing.T) {
+	for _, when := range []string{"app quit", "retry limit"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				u := testUpdater(t)
+				setup := runningInstaller(t, u)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start := time.Now()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					u.cleanupInstallFiles(ctx)
+				}()
+				synctest.Wait()
+				want := 50 * time.Second
+				if when == "app quit" {
+					cancel()
+					want = 0
+				}
+				<-done
+				if elapsed := time.Since(start); elapsed != want {
+					t.Fatalf("cleanup took %v, want %v", elapsed, want)
+				}
+				if err := setup.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(setup.Name()); err != nil {
+					t.Fatal(err)
+				}
+				restarted := testUpdater(t)
+				restarted.stageDir = u.stageDir
+				restarted.cleanupInstallFiles(t.Context())
+				if _, err := os.Stat(setup.Name()); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("installer after restart: %v", err)
+				}
+			})
+		})
+	}
 }
 
 func TestHelperAcknowledgment(t *testing.T) {
