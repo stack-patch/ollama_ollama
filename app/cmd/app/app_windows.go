@@ -31,6 +31,22 @@ var (
 )
 
 func init() {
+	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
+		if err := updater.RunHelper(os.Args[2]); err != nil {
+			if os.Args[2] == "true" {
+				switch {
+				case errors.Is(err, updater.ErrRelaunchFailed):
+					showUpdateError("Ollama couldn’t restart. Open Ollama again.")
+				case errors.Is(err, updater.ErrSetupFailed):
+					showUpdateError("Setup couldn’t finish installing the update. You can try again from the tray.")
+				}
+			}
+			fmt.Fprintln(os.Stdout, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	// With alternate install location use executable location
 	exe, err := os.Executable()
 	if err != nil {
@@ -70,8 +86,7 @@ func installSymlink() {}
 
 // appCallbacks is what the tray asks of the app.
 type appCallbacks struct {
-	tray     atomic.Pointer[trayIcon] // set once the tray is up
-	shutdown func()
+	tray atomic.Pointer[trayIcon] // set once the tray is up
 }
 
 var app = &appCallbacks{}
@@ -97,27 +112,20 @@ func (app *appCallbacks) EndSession() {
 	closeChats()
 }
 
+func showUpdateError(message string) {
+	text, _ := windows.UTF16PtrFromString(message)
+	title, _ := windows.UTF16PtrFromString("Ollama update")
+	_, _ = windows.MessageBox(0, text, title, mbIconWarning|mbSetForeground)
+}
+
 func (app *appCallbacks) DoUpdate() {
-	// Replies under way are stopped and kept, before the server goes.
-	closeChats()
-
-	// Safeguard in case we have requests in flight that need to drain...
-	slog.Info("Waiting for server to shutdown")
-
-	app.shutdown()
-
-	if err := appUpdater.Install(); err != nil { //nolint:staticcheck,nolintlint // Install may always return non-nil on Windows
-		slog.Warn(fmt.Sprintf("upgrade attempt failed: %s", err))
-		// Everything's stopped by now, so Ollama starts again as it was.
-		exe, err := os.Executable()
-		if err == nil {
-			err = exec.Command(exe).Start()
+	prepareWindowsUpdate(func() bool {
+		if err := appUpdater.Install(); err != nil {
+			slog.Warn("upgrade handoff failed", "error", err)
+			return false
 		}
-		if err != nil {
-			slog.Error("failed to start Ollama again", "error", err)
-		}
-		os.Exit(1)
-	}
+		return true
+	}, app.Quit)
 }
 
 // HandleURLScheme opens an ollama:// URL another instance was given.
@@ -139,8 +147,7 @@ func UpdateAvailable(ver string) error {
 	return nil
 }
 
-func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
-	app.shutdown = shutdown
+func osRun(_ func(), startHidden bool, urlSchemeRequest string) {
 	tray, err := newTrayIcon(app)
 	if err != nil {
 		log.Fatalf("Failed to start: %s", err)
@@ -179,7 +186,9 @@ func osRun(shutdown func(), startHidden bool, urlSchemeRequest string) {
 	if !startHidden || urlSchemeRequest != "" {
 		showPendingUpdate()
 	}
-	runInitialWindowsUI(startHidden, urlSchemeRequest, startHiddenTasks, handleURLSchemeInCurrentInstance, openUI)
+	runInitialWindowsUI(startHidden, urlSchemeRequest, func() {
+		prepareWindowsUpdate(startHiddenTasks, app.Quit)
+	}, handleURLSchemeInCurrentInstance, openUI)
 
 	tray.Run() // This will block the main thread
 }
@@ -263,9 +272,6 @@ func (link loginShortcut) SetEnabled(enabled bool) error {
 		os.Remove(link.path)
 	}
 	return err
-}
-
-func LaunchNewApp() {
 }
 
 func openLicenses() error {
