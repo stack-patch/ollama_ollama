@@ -49,6 +49,10 @@ type model struct {
 	vision atomic.Bool
 	// loaded is the context length it's loaded with, or 0 if it isn't.
 	loaded atomic.Int64
+	// longest is the most context it can have, or 0 for 8192.
+	longest atomic.Int64
+	// tools says it was last loaded with tools.
+	tools atomic.Bool
 	// evals is how many tokens it says a reply took, if it does.
 	evals int
 	// system is its own system prompt.
@@ -67,7 +71,7 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if m.vision.Load() {
 			capabilities += `,"vision"`
 		}
-		fmt.Fprintf(w, `{"capabilities":[%s],"model_info":{"general.architecture":"fake","fake.context_length":8192},"system":%q}`, capabilities, m.system)
+		fmt.Fprintf(w, `{"capabilities":[%s],"model_info":{"general.architecture":"fake","fake.context_length":%d},"system":%q}`, capabilities, max(m.longest.Load(), 8192), m.system)
 		return
 	case "/api/ps":
 		models := []api.ProcessModelResponse{}
@@ -86,6 +90,7 @@ func (m *model) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case len(req.Messages) == 0:
 		// Loading the model.
+		m.tools.Store(len(req.Tools) > 0)
 		fmt.Fprintln(w, `{"model":"fake","done":true}`)
 		return
 	case req.Messages[0].Content == namePrompt:

@@ -105,8 +105,12 @@ type queuedRequest interface {
 
 type Runner struct {
 	parallel         int
-	parallelContext  int
-	fullContextBytes int64 // Estimated per-client storage at the projected context size.
+	requestedContext int    // Context the user asked for, or 0 to report what fits.
+	servingContext   int    // Context to report. Requests can use contextLength.
+	fullMemory       uint64 // Memory it needs with contextLength, 0 if unknown.
+	otherModels      int64  // Memory of models that are unloaded if it needs it.
+	fullContextBytes int64  // Estimated per-client storage at the projected context size.
+	attention        attentionShape
 	Model            model.Model
 	weights          *mlx.Scope
 	Tokenizer        *tokenizer.Tokenizer
@@ -139,6 +143,7 @@ func (r *Runner) Load(modelName string) error {
 	r.weights = mlx.NewScope()
 	r.weights.Attach(weights...)
 	configureWiredMemory()
+	r.configureContext()
 	r.configureParallelism()
 	if r.cache != nil {
 		r.checkpoints.open(r.cache)
@@ -244,12 +249,8 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
-		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = parallelContextLength(r.contextLength, r.parallelContext)
-		}
-		width, fullContextBytes := modelShapes(m, draftModel, capacity)
-		r.fullContextBytes = fullContextBytes
+		var width int
+		width, r.fullContextBytes, r.attention = modelShapes(m, draftModel, parallelContextLength(r.contextLength, r.requestedContext))
 		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
 
 		return w
@@ -286,7 +287,7 @@ func newDraftCaches(draft model.DraftModel) []cache.Cache {
 // modelShapes inspects the existing one-token load graph without evaluating it.
 // Cache dimensions come from the same forward used for inference, including the
 // drafter, at the projected context size.
-func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, fullContextBytes int64) {
+func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, fullContextBytes int64, attention attentionShape) {
 	mlx.Scoped(func() {
 		caches := m.NewCaches()
 		var draftCaches []cache.Cache
@@ -304,6 +305,7 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 			InputIDs:     mlx.FromValues([]int32{0}, 1, 1),
 			SeqOffsets:   []int32{0},
 			SeqQueryLens: []int32{1},
+			Attention:    attention.widest,
 		}
 		hidden, aux := m.Forward(b, cache.Layers(caches))
 		logits := m.Unembed(hidden)
@@ -348,7 +350,7 @@ func modelShapes(m model.Model, draft model.DraftModel, tokens int) (width int, 
 		}
 		fullContextBytes = max(fullContextBytes, scoreBytes)
 	})
-	return width, fullContextBytes
+	return width, fullContextBytes, attention
 }
 
 func configureWiredMemory() {
