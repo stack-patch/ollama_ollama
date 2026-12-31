@@ -105,7 +105,9 @@ func (u *Updater) upgradeLogFile() string {
 
 // RunHelper runs before normal desktop startup. The helper holds the stage
 // lock from selection through verification, installation and relaunch.
-func RunHelper(mode string) error {
+// For manual updates, showProgress returns a function to close the window
+// or nil to use Setup's progress window instead.
+func RunHelper(mode string, showProgress func() func()) error {
 	st := &store.Store{}
 	defer st.Close()
 	u := New(st)
@@ -123,11 +125,24 @@ func RunHelper(mode string) error {
 	}
 	defer log.Close()
 	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
-	if err := u.installPending(interactive); err != nil {
+	if err := u.installWithProgress(interactive, showProgress); err != nil {
 		slog.Error("update failed", "error", err)
 		return err
 	}
 	return nil
+}
+
+func (u *Updater) installWithProgress(interactive bool, showProgress func() func()) error {
+	if interactive {
+		if closeWindow := showProgress(); closeWindow != nil {
+			u.showingProgress = true
+			defer func() {
+				u.showingProgress = false
+				closeWindow()
+			}()
+		}
+	}
+	return u.installPending(interactive)
 }
 
 func (u *Updater) installPlatform(stage *stagedUpdate, interactive bool) error {
@@ -196,7 +211,7 @@ func (u *Updater) runInstaller(stage *stagedUpdate, interactive bool, parent win
 	if !interactive && !u.automaticUpdatesEnabled() {
 		return false, errAutomaticUpdatesDisabled
 	}
-	cmd := inno.Command(stage.path(), u.upgradeLogFile(), interactive)
+	cmd := inno.Command(stage.path(), u.upgradeLogFile(), interactive, u.showingProgress)
 	if _, err := fmt.Fprintln(os.Stdout, "ready"); err != nil {
 		return false, err
 	}

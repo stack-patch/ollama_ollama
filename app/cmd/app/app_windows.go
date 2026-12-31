@@ -32,7 +32,7 @@ var (
 
 func init() {
 	if len(os.Args) == 3 && os.Args[1] == updater.HelperFlag {
-		if err := updater.RunHelper(os.Args[2]); err != nil {
+		if err := updater.RunHelper(os.Args[2], showUpdateProgress); err != nil {
 			if os.Args[2] == "true" {
 				switch {
 				case errors.Is(err, updater.ErrRelaunchFailed):

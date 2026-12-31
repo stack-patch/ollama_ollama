@@ -46,6 +46,8 @@ type Updater struct {
 	downloadDone   chan struct{}
 	installing     bool
 	retryAfter     time.Time
+
+	showingProgress bool // The Windows helper owns the progress window.
 }
 
 func New(st updateStore) *Updater {
